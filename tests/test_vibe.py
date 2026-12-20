@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor, wait
 from unittest.mock import patch
 from pathlib import Path
 
@@ -1057,6 +1058,76 @@ class LedgerTests(Project):
         with patch.dict(os.environ, self.env()):
             v = vibe.Vibe({"session_id": self.sid, "prompt_id": self.pid})
             return v, v.ledger()
+
+    def test_prompt_post_tool_and_stop_finish_while_ledger_is_busy(self):
+        v, _ = self.records()
+        v.log(ev="turn")
+        v.log(ev="run", cmd="pytest", ok=False, exit=1)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            with v.ledger_lock() as locked:
+                self.assertTrue(locked)
+                jobs = [
+                    pool.submit(self.hook, "prompt", session_id="prompt", prompt="new request"),
+                    pool.submit(self.hook, "post-tool", session_id="tool", tool_name="Bash",
+                                tool_input={"command": "echo text > readme.txt"}),
+                    pool.submit(self.stop),
+                ]
+                # Hold the lock until all three real hook processes have returned.
+                self.assertFalse(wait(jobs, timeout=vibe.LEDGER_WAIT + 3).not_done)
+                for job in jobs[:2]:
+                    self.assertEqual(job.result()[1].returncode, 0)
+                self.assertIn("pytest", jobs[2].result()["reason"])
+                self.assertEqual(len(list(v.dir.glob("pending-*.jsonl"))), 3)
+                self.assertFalse((v.dir / "errors.log").exists())
+                self.assertTrue(v.snapshots(1))  # prompt backup did not need ledger.lock
+        self.hook("post-tool-fail", tool_name="Bash", tool_input={"command": "pytest"}, error="Exit code 1")
+        self.assertFalse(list(v.dir.glob("pending-*.jsonl")))
+        expected = [("s1", "turn"), ("s1", "run"), ("prompt", "turn"),
+                    ("tool", "mutate"), ("s1", "stop_block"), ("s1", "run")]
+        for _ in range(2):
+            self.assertCountEqual([(e["sid"], e["ev"]) for e in v.ledger()], expected)
+
+    def test_busy_reader_sees_pending_proof_and_replay_survives_rotation(self):
+        v, _ = self.records()
+        reader, _ = self.records()
+        reader.ledger_wait = 0
+        with v.ledger_lock():
+            reader.log(ev="turn")
+            reader.log(ev="run", cmd="pytest", ok=False, exit=1)
+            reader.stop_event("stop_block")
+            self.assertEqual([e["ev"] for e in reader.turn()], ["turn", "run", "stop_block"])
+            saved = {p: p.read_bytes() for p in v.dir.glob("pending-*.jsonl")}
+            self.assertEqual(len(saved), 3)
+        with patch.object(vibe, "LEDGER_MAX", 1):
+            self.assertEqual(len(v.ledger()), 3)
+        # Simulate interruption after the archive append, before pending cleanup.
+        for path, raw in saved.items():
+            path.write_bytes(raw)
+        self.assertEqual([e["ev"] for e in self.records()[1]], ["turn", "run", "stop_block"])
+        self.assertFalse(list(v.dir.glob("pending-*.jsonl")))
+        self.assertEqual(len(v.ledger()), 3)
+
+    def test_archive_scan_releases_lock_and_keeps_other_sessions_edits(self):
+        reader, _ = self.records()
+        other, _ = self.records()
+        other.sid = "other"
+        other.ledger_wait = 0
+        with patch.object(vibe, "LEDGER_MAX", 1):
+            reader.log(ev="turn")
+            other.log(ev="edit", path="app.py")
+            other.log(ev="run", cmd="pytest", ok=True)
+        scan = reader.archive_lines
+
+        def concurrent_scan(sizes, scoped):
+            with other.ledger_lock() as acquired:
+                self.assertTrue(acquired)
+            yield from scan(sizes, scoped)
+
+        with patch.object(reader, "archive_lines", side_effect=concurrent_scan) as scans:
+            self.assertEqual([e["ev"] for e in reader.turn()], ["turn"])
+            self.assertEqual([e["ev"] for e in reader.ledger(scoped=True)], ["turn", "edit"])
+            self.assertEqual(scans.call_count, 1)
+            self.assertEqual([e["ev"] for e in reader.ledger()], ["turn", "edit", "run"])
 
     def test_stop_block_recheck_pass_and_seven_day_counts(self):
         self.hook("prompt", prompt="change")

@@ -8,6 +8,7 @@ cloned repository cannot plant commands and `git clean` cannot delete backups.
 Every hook fails open: an internal error never blocks the user's work.
 """
 
+import errno
 import hashlib
 from contextlib import contextmanager
 import json
@@ -21,10 +22,12 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 VERSION = "6.1.1"
 LEDGER_MAX = 2_000_000
+LEDGER_WAIT = 2.0
 DEFAULTS = {"codex": "auto", "ratchet": True, "snapshots": True, "packages": True, "lang": None, "safe_to_delete": []}
 DOC_EXT = {"md", "mdx", "txt", "rst", "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "pdf", "csv", "lock",
            "log", "snap", "map"}
@@ -123,6 +126,11 @@ class Vibe:
         home = Path(os.environ.get("VIBE_HOME") or Path.home() / ".vibe-claude")
         slug = re.sub(r"[^\w.-]", "_", self.root.name)[:40]
         self.dir = home / "projects" / f"{slug}-{hashlib.sha1(str(self.root).encode()).hexdigest()[:10]}"
+        self.ledger_wait = LEDGER_WAIT  # shared by every read and write in this hook
+        self.archive_sizes = {}
+        self.archive_ids = set()
+        self.archive_rows = []
+        self.archive_scoped = False
         self.sid = str(data.get("session_id", ""))
         self.pid = str(data.get("prompt_id", ""))
 
@@ -171,20 +179,37 @@ class Vibe:
     # ---- ledger
     @contextmanager
     def ledger_lock(self):
-        """Serialize append, rotation and readers across hook processes."""
+        """Yield False on contention once this hook's total wait budget runs out."""
         self.dir.mkdir(parents=True, exist_ok=True)
         with (self.dir / "ledger.lock").open("a+b") as lock:
             if os.name == "nt":
                 import msvcrt
-                lock.write(b"\0")
-                lock.flush()
+                if not lock.tell():
+                    lock.write(b"\0")
+                    lock.flush()
                 lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
             else:
                 import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            started = time.monotonic()
+            while True:
+                try:
+                    if os.name == "nt":
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    left = self.ledger_wait - (time.monotonic() - started)
+                    if left <= 0:
+                        self.ledger_wait = 0
+                        yield False
+                        return
+                    time.sleep(min(0.02, left))
+            self.ledger_wait = max(0, self.ledger_wait - (time.monotonic() - started))
             try:
-                yield
+                yield True
             finally:
                 if os.name == "nt":
                     lock.seek(0)
@@ -192,64 +217,150 @@ class Vibe:
                 else:
                     fcntl.flock(lock, fcntl.LOCK_UN)
 
-    def ledger(self):
-        """Read archives too, including requests that straddle a rotation."""
-        with self.ledger_lock():
-            return self.read_ledger()
+    @staticmethod
+    def records(lines):
+        for line in lines:
+            try:
+                e = json.loads(line)
+                if isinstance(e, dict):
+                    yield e
+            except ValueError:
+                continue  # old or interrupted records are not events
 
-    def read_ledger(self):
-        """Caller holds ledger_lock, including when checking event idempotency."""
-        out = []
-        paths = sorted(self.dir.glob("ledger-[0-9][0-9][0-9][0-9][0-9][0-9].jsonl"))
-        paths.append(self.dir / "ledger.jsonl")
-        for path in paths:
-            if not path.exists():
+    def defer(self, entry):
+        # Publish complete files only. A retry after append but before unlink is safe.
+        entry.setdefault("event_id", uuid.uuid4().hex)
+        with tempfile.NamedTemporaryFile(dir=self.dir, delete=False) as f:
+            f.write((json.dumps(entry, ensure_ascii=False) + "\n").encode())
+        Path(f.name).replace(self.dir / ("pending-" + uuid.uuid4().hex + ".jsonl"))
+
+    def archives(self):
+        # Monthly files only grow. Pin their byte limits, not the lock, while decoding.
+        return {p: p.stat().st_size for p in sorted(self.dir.glob("ledger-" + "[0-9]" * 6 + ".jsonl"))}
+
+    def archive_lines(self, sizes, scoped):
+        sid = json.dumps(self.sid, ensure_ascii=False).encode()
+        for path, remaining in sizes.items():
+            with path.open("rb") as f:
+                while remaining:
+                    line = f.readline(remaining)
+                    if not line:
+                        break
+                    remaining -= len(line)
+                    # Proof needs our session and other sessions' edits. Always check
+                    # event ids and fall back to decoding escaped legacy strings.
+                    if (not scoped or sid in line or b'"edit"' in line or b'"mutate"' in line
+                            or b'"event_id"' in line or b'\\u' in line):
+                        yield line
+
+    def read_archives(self, sizes, scoped):
+        if sizes == self.archive_sizes and (scoped or not self.archive_scoped):
+            return
+        rows, ids = [], set()
+        for e in self.records(self.archive_lines(sizes, scoped)):
+            if e.get("event_id"):
+                ids.add(e["event_id"])
+            if not scoped or e.get("sid") == self.sid or e.get("ev") in ("edit", "mutate"):
+                rows.append(e)
+        self.archive_sizes, self.archive_scoped = sizes, scoped
+        self.archive_rows, self.archive_ids = rows, ids
+
+    def new_records(self, current, batch):
+        seen = {e["event_id"] for e in current if e.get("event_id")}
+        for e in batch:
+            key = e.get("event_id")
+            if key and (key in seen or key in self.archive_ids):
                 continue
-            for line in path.read_text().splitlines():
-                try:
-                    e = json.loads(line)
-                    if isinstance(e, dict):
-                        out.append(e)
-                except ValueError:
-                    continue  # old or interrupted records are not events
-        return sorted(out, key=lambda e: e.get("t", 0))
+            seen.add(key)
+            yield e
+
+    def ledger_io(self, entry=None):
+        """Merge waiting events on the next read or write, including across rotation."""
+        path = self.dir / "ledger.jsonl"
+        for attempt in range(3):
+            with self.ledger_lock() as locked:
+                if not locked and entry is not None:
+                    self.defer(entry)
+                    return
+                pending = sorted(self.dir.glob("pending-*.jsonl"))
+                if entry is not None and not pending and not entry.get("event_id"):
+                    self.append_records(path, [entry])
+                    return
+
+                # On timeout, read pending first so a concurrent merge cannot hide
+                # a row. new_records also handles a row visible in both places.
+                batch = []
+                for file in pending:
+                    try:
+                        batch.append(json.loads(file.read_bytes()))
+                    except FileNotFoundError:
+                        continue
+                if entry is not None:
+                    batch.append(entry)
+                raw = path.read_bytes() if path.exists() else b""
+                sizes = self.archives()
+                if not locked or not batch:
+                    return sizes, raw, batch
+                if sizes == self.archive_sizes:
+                    fresh = list(self.new_records(self.records(raw.splitlines()), batch))
+                    if fresh:
+                        self.append_records(path, fresh)
+                    for file in pending:
+                        file.unlink()
+                    # Return the pre-rotation view plus exactly the newly merged rows.
+                    return sizes, raw, fresh
+                if attempt == 2:  # repeated rotations: leave the batch for the next hook
+                    if entry is not None:
+                        self.defer(entry)
+                    return sizes, raw, batch
+            # Recheck sizes under lock after the slow part, never scan history inside it.
+            self.read_archives(sizes, scoped=True)
+
+    def ledger(self, scoped=False):
+        """Read archives too, including requests that straddle a rotation."""
+        sizes, raw, pending = self.ledger_io()
+        self.read_archives(sizes, scoped)
+        current = list(self.records(raw.splitlines()))
+        if pending:
+            current.extend(self.new_records(current, pending))
+        return sorted(self.archive_rows + current, key=lambda e: e.get("t", 0))
 
     def log(self, **entry):
         if not self.enabled:
             return
-        self.dir.mkdir(parents=True, exist_ok=True)
         entry.update(t=time.time(), sid=self.sid, pid=self.pid, version=VERSION)
-        path = self.dir / "ledger.jsonl"
-        with self.ledger_lock():
-            if entry.get("event_id") and any(e.get("event_id") == entry["event_id"] for e in self.read_ledger()):
-                return
-            with path.open("a+b") as f:
-                # Do not join a new event to a truncated legacy record.
-                f.seek(0, os.SEEK_END)
-                if f.tell():
-                    f.seek(-1, os.SEEK_END)
-                    if f.read(1) != b"\n":
-                        f.write(b"\n")
+        self.ledger_io(entry)
+
+    def append_records(self, path, entries):
+        """Caller holds ledger_lock for the append and possible rotation."""
+        with path.open("a+b") as f:
+            # Do not join a new event to a truncated legacy record.
+            f.seek(0, os.SEEK_END)
+            if f.tell():
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            for entry in entries:
                 f.write((json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"))
-            if path.stat().st_size > LEDGER_MAX:
-                # Append to monthly archives. Keep even malformed legacy lines.
-                months = {}
-                for line in path.read_text().splitlines(keepends=True):
-                    try:
-                        ts = json.loads(line).get("t", entry["t"])
-                        month = time.strftime("%Y%m", time.localtime(ts))
-                    except (ValueError, TypeError, AttributeError, OverflowError, OSError):
-                        month = time.strftime("%Y%m")
-                    months.setdefault(month, []).append(line)
-                for month, lines in months.items():
-                    with (self.dir / f"ledger-{month}.jsonl").open("a") as archive:
-                        archive.writelines(lines)
-                path.write_text("")
+        if path.stat().st_size > LEDGER_MAX:
+            # Append to monthly archives. Keep even malformed legacy lines.
+            months = {}
+            for line in path.read_bytes().splitlines(keepends=True):
+                try:
+                    ts = json.loads(line).get("t", entries[-1]["t"])
+                    month = time.strftime("%Y%m", time.localtime(ts))
+                except (ValueError, TypeError, AttributeError, OverflowError, OSError):
+                    month = time.strftime("%Y%m")
+                months.setdefault(month, []).append(line)
+            for month, lines in months.items():
+                with (self.dir / f"ledger-{month}.jsonl").open("ab") as archive:
+                    archive.writelines(lines)
+            path.write_bytes(b"")
 
     def turn(self):
         """Ledger entries of the current user request (same prompt_id)."""
         out = []
-        for e in self.ledger():
+        for e in self.ledger(scoped=True):
             if e.get("sid") != self.sid:
                 continue
             if self.pid:
@@ -1777,7 +1888,7 @@ def session_changes(v, diff=None):
     # but don't claim the whole file was verified or pass that mixed diff to the reviewer.
     shared = {path for path in own if path in digests
               and (digests[path] is None or file_digest(v.root, path) != digests[path])}
-    for e in v.ledger():
+    for e in v.ledger(scoped=True):
         if e.get("sid") == v.sid or e.get("t", 0) < info.get("t", 0):
             continue
         paths, _ = targets(e)
