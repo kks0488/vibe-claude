@@ -300,7 +300,7 @@ class Vibe:
                 raw = path.read_bytes() if path.exists() else b""
                 sizes = self.archives()
                 if not locked or not batch:
-                    return sizes, raw, batch
+                    return sizes, raw, batch, locked
                 if sizes == self.archive_sizes:
                     fresh = list(self.new_records(self.records(raw.splitlines()), batch))
                     if fresh:
@@ -308,19 +308,37 @@ class Vibe:
                     for file in pending:
                         file.unlink()
                     # Return the pre-rotation view plus exactly the newly merged rows.
-                    return sizes, raw, fresh
+                    return sizes, raw, fresh, locked
                 if attempt == 2:  # repeated rotations: leave the batch for the next hook
                     if entry is not None:
                         self.defer(entry)
-                    return sizes, raw, batch
+                    return sizes, raw, batch, locked
             # Recheck sizes under lock after the slow part, never scan history inside it.
             self.read_archives(sizes, scoped=True)
 
+    def unarchived_records(self, current):
+        # An unlocked read can see the same rows before and after an archive append.
+        # Direct writes have no event_id. Match those one-for-one by the whole row,
+        # indexing only timestamps present in the current ledger.
+        copies = {e["t"]: [] for e in current if not e.get("event_id") and "t" in e}
+        if copies:
+            for e in self.archive_rows:
+                if e.get("t") in copies:
+                    copies[e["t"]].append(e)
+        for e in self.new_records((), current):
+            matches = copies.get(e.get("t"))
+            if matches and e in matches:
+                matches.remove(e)
+            else:
+                yield e
+
     def ledger(self, scoped=False):
         """Read archives too, including requests that straddle a rotation."""
-        sizes, raw, pending = self.ledger_io()
+        sizes, raw, pending, locked = self.ledger_io()
         self.read_archives(sizes, scoped)
         current = list(self.records(raw.splitlines()))
+        if not locked and sizes:
+            current = list(self.unarchived_records(current))
         if pending:
             current.extend(self.new_records(current, pending))
         return sorted(self.archive_rows + current, key=lambda e: e.get("t", 0))

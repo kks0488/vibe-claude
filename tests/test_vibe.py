@@ -1107,6 +1107,46 @@ class LedgerTests(Project):
         self.assertFalse(list(v.dir.glob("pending-*.jsonl")))
         self.assertEqual(len(v.ledger()), 3)
 
+    def test_busy_reader_counts_each_undo_once_during_rotation(self):
+        writer, _ = self.records()
+        reader, _ = self.records()
+        reader.ledger_wait = 0
+        writer.log(ev="undo", target="direct", ok=True)
+        with writer.ledger_lock():
+            reader.log(ev="undo", target="deferred", ok=True)
+
+        # Read after the archive append, before clearing either ledger or pending files.
+        write_bytes = Path.write_bytes
+        during = []
+
+        def before_clear(path, data):
+            if path == writer.dir / "ledger.jsonl" and data == b"":
+                self.assertTrue(writer.archives())
+                self.assertTrue(list(writer.dir.glob("pending-*.jsonl")))
+                during.extend(e["target"] for e in reader.turn())
+            return write_bytes(path, data)
+
+        with patch.object(vibe, "LEDGER_MAX", 1), patch.object(Path, "write_bytes", before_clear):
+            writer.ledger()
+        self.assertCountEqual(during, ["direct", "deferred"])
+        self.assertCountEqual([e["target"] for e in reader.ledger()], ["direct", "deferred"])
+
+    def test_busy_reader_keeps_distinct_rows_during_partial_rotation(self):
+        writer, _ = self.records()
+        reader, _ = self.records()
+        reader.ledger_wait = 0
+        now = time.time()
+        first = dict(ev="undo", t=now, target="first")
+        second = dict(ev="undo", t=now, target="second")
+        older = dict(ev="undo", t=now - 40 * 86400, target="older", event_id="old")
+        current = writer.dir / "ledger.jsonl"
+        month = time.strftime("%Y%m", time.localtime(now))
+        with writer.ledger_lock():
+            writer.append_records(current, [first, second, older])
+            # Only the first line has reached the archive so far.
+            writer.append_records(writer.dir / f"ledger-{month}.jsonl", [first])
+            self.assertEqual(reader.ledger(), [older, first, second])
+
     def test_archive_scan_releases_lock_and_keeps_other_sessions_edits(self):
         reader, _ = self.records()
         other, _ = self.records()
