@@ -229,7 +229,6 @@ class Vibe:
 
     def defer(self, entry):
         # Publish complete files only. A retry after append but before unlink is safe.
-        entry.setdefault("event_id", uuid.uuid4().hex)
         with tempfile.NamedTemporaryFile(dir=self.dir, delete=False) as f:
             f.write((json.dumps(entry, ensure_ascii=False) + "\n").encode())
         Path(f.name).replace(self.dir / ("pending-" + uuid.uuid4().hex + ".jsonl"))
@@ -277,13 +276,17 @@ class Vibe:
     def ledger_io(self, entry=None):
         """Merge waiting events on the next read or write, including across rotation."""
         path = self.dir / "ledger.jsonl"
+        # Only caller-supplied ids (e.g. stop retries) need a history check on write.
+        new_event = entry is not None and not entry.get("event_id")
+        if new_event:
+            entry["event_id"] = uuid.uuid4().hex
         for attempt in range(3):
             with self.ledger_lock() as locked:
                 if not locked and entry is not None:
                     self.defer(entry)
                     return
                 pending = sorted(self.dir.glob("pending-*.jsonl"))
-                if entry is not None and not pending and not entry.get("event_id"):
+                if new_event and not pending:
                     self.append_records(path, [entry])
                     return
 
@@ -318,12 +321,12 @@ class Vibe:
 
     def unarchived_records(self, current):
         # An unlocked read can see the same rows before and after an archive append.
-        # Direct writes have no event_id. Match those one-for-one by the whole row,
+        # Legacy rows lack event_id. Match those one-for-one by the whole row,
         # indexing only timestamps present in the current ledger.
         copies = {e["t"]: [] for e in current if not e.get("event_id") and "t" in e}
         if copies:
             for e in self.archive_rows:
-                if e.get("t") in copies:
+                if not e.get("event_id") and e.get("t") in copies:
                     copies[e["t"]].append(e)
         for e in self.new_records((), current):
             matches = copies.get(e.get("t"))

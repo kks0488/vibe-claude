@@ -1131,6 +1131,46 @@ class LedgerTests(Project):
         self.assertCountEqual(during, ["direct", "deferred"])
         self.assertCountEqual([e["target"] for e in reader.ledger()], ["direct", "deferred"])
 
+    def test_busy_reader_keeps_identical_undos_from_separate_writes(self):
+        first, _ = self.records()
+        second, _ = self.records()
+        reader, _ = self.records()
+        reader.ledger_wait = 0
+        with patch.object(vibe.time, "time", return_value=time.time()):
+            with patch.object(vibe, "LEDGER_MAX", 1):
+                first.log(ev="undo", target="same", ok=True)
+            second.log(ev="undo", target="same", ok=True)
+        with first.ledger_lock():
+            self.assertTrue(first.archives())
+            during = reader.ledger()
+            self.assertEqual(len(during), 2)
+            self.assertEqual(reader.turn(), during)
+        self.assertEqual(reader.ledger(), during)
+        left, right = (e.copy() for e in during)
+        self.assertNotEqual(left.pop("event_id"), right.pop("event_id"))
+        self.assertEqual(left, right)
+
+    def test_busy_reader_matches_legacy_copies_alongside_new_undos(self):
+        writer, _ = self.records()
+        reader, _ = self.records()
+        reader.ledger_wait = 0
+        now = time.time()
+        legacy = dict(ev="undo", t=now, sid=self.sid, pid=self.pid, version=vibe.VERSION)
+        current = writer.dir / "ledger.jsonl"
+        month = time.strftime("%Y%m", time.localtime(now))
+        with writer.ledger_lock():
+            writer.append_records(current, [legacy, legacy])
+            writer.append_records(writer.dir / f"ledger-{month}.jsonl", [legacy])
+            reader.log(ev="turn")
+        # The direct write must also get an id when it merges pending events.
+        with patch.object(vibe.time, "time", return_value=now):
+            writer.log(ev="undo")
+        with writer.ledger_lock():
+            undos = [e for e in reader.turn() if e["ev"] == "undo"]
+            self.assertEqual(undos.count(legacy), 2)
+            self.assertEqual(len(undos), 3)
+            self.assertTrue(undos[-1]["event_id"])
+
     def test_busy_reader_keeps_distinct_rows_during_partial_rotation(self):
         writer, _ = self.records()
         reader, _ = self.records()
