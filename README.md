@@ -24,7 +24,7 @@ If Claude tries to finish without running the code it changed, it is sent back t
 <td width="50%" valign="top">
 
 ### It keeps your files safe
-Your files are backed up before every request and before risky commands. If something breaks or disappears, say "undo".
+Project files are backed up at each request and before risky commands, except git-ignored files and files over 5 MB. If something breaks or disappears, say "undo".
 
 </td>
 </tr>
@@ -32,7 +32,7 @@ Your files are backed up before every request and before risky commands. If some
 <td width="50%" valign="top">
 
 ### A second AI reviews the change
-If you use OpenAI Codex, it reviews each change and sends Claude back to fix real problems. Without Codex this step is skipped.
+If Codex CLI is installed and signed in, it reviews eligible changes for up to two rounds per request and sends Claude back to fix real problems. Without Codex this step is skipped.
 
 </td>
 <td width="50%" valign="top">
