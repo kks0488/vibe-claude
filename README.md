@@ -184,3 +184,7 @@ Claude Code already has plan mode, memory, subagents, `/rewind`, `/code-review` 
   <br>
   <a href="CHANGELOG.md">Changelog</a> / <a href="docs/HISTORY.md">History</a> / <a href="PRIVACY.md">Privacy</a> / MIT © Kyoungsoo Kim and contributors
 </p>
+
+<p align="center">
+  Made by Kyoungsoo Kim, who leads <a href="https://noice.kr/en/">NOICE STUDIO</a>, an architectural design studio in Seoul.
+</p>
